@@ -24,7 +24,7 @@ class ApiTestCase(unittest.TestCase):
 
     def setUp(self):
         self.gateway.reset()
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.config = Config(
             api_key=API_KEY,
             gateway_base_url=self.gateway.base_url,
@@ -241,8 +241,16 @@ class TestGatewayFailures(ApiTestCase):
             self.assert_failed_and_persisted(self.create(), 502, "gateway_invalid_response")
 
     def test_gateway_unreachable(self):
-        cfg = Config(**{**self.config.__dict__, "gateway_base_url": "http://127.0.0.1:9/gateway/api/v1"})
-        res = create_app(cfg).test_client().post("/api/v1/payments", json={"amount": 5}, headers=AUTH)
+        # Simula "conexão recusada" diretamente: o comportamento real de uma porta
+        # fechada varia entre sistemas (no Windows vira timeout), o que tornava o teste frágil.
+        import requests
+        from unittest import mock
+
+        session = mock.Mock(spec=requests.Session)
+        session.request.side_effect = requests.ConnectionError("connection refused")
+        gateway = GatewayClient(self.gateway.base_url, GATEWAY_TOKEN, 0.5, session=session)
+        res = create_app(self.config, gateway=gateway).test_client().post(
+            "/api/v1/payments", json={"amount": 5}, headers=AUTH)
         self.assertEqual(res.status_code, 502)
         self.assertEqual(res.get_json()["error"]["code"], "gateway_unavailable")
 
@@ -369,9 +377,13 @@ class TestLifecycle(ApiTestCase):
         from app.db import connect
         from app.repository import PaymentRepository
         pid = self.create().get_json()["id"]
-        repo = PaymentRepository(connect(self.config.database_path))
-        self.assertTrue(repo.transition(pid, "pending", "cancelled", "api"))
-        self.assertFalse(repo.transition(pid, "pending", "approved", "api"))
+        conn = connect(self.config.database_path)
+        try:
+            repo = PaymentRepository(conn)
+            self.assertTrue(repo.transition(pid, "pending", "cancelled", "api"))
+            self.assertFalse(repo.transition(pid, "pending", "approved", "api"))
+        finally:
+            conn.close()
 
     def test_unknown_payment_and_reason_validation(self):
         self.assertEqual(self.client.get("/api/v1/payments/pay_missing", headers=AUTH).status_code, 404)
